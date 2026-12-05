@@ -1,0 +1,391 @@
+# Tests Patrol Android des apps mobiles Truckrs contre l'environnement de recette.
+# Les scripts, le code des apps et l'outillage sont privés et clonés à chaque passage.
+# Dépôt public : le journal n'affiche que des compteurs, tout artefact est chiffré, aucun déclenchement par pull request.
+name: Patrol Android (UAT)
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App à tester
+        type: choice
+        options: [toutes, candidate, haulier]
+        default: toutes
+      app_ref:
+        description: Branche, tag ou commit de l'app (main par défaut)
+        required: false
+        default: main
+      retries:
+        description: Relances des tests sans résultat (vide = variable du dépôt PATROL_RETRIES, sinon 1 ; 0 = jamais)
+        required: false
+        default: ''
+
+concurrency:
+  group: patrol-uat
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP_REF: ${{ inputs.app_ref || 'main' }}
+  PATROL_CLI_VERSION: 4.8.0
+  ANDROID_API_LEVEL: 35
+  SHARDS_CANDIDATE: 8
+  SHARDS_HAULIER: 8
+  SHARD_TIMEOUT_MIN: 60
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+      apps: ${{ steps.plan.outputs.apps }}
+      shards: ${{ steps.plan.outputs.shards }}
+      retries: ${{ steps.plan.outputs.retries }}
+      budget: ${{ steps.plan.outputs.budget }}
+      step_timeout: ${{ steps.plan.outputs.step_timeout }}
+      job_timeout: ${{ steps.plan.outputs.job_timeout }}
+    steps:
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          skip=false
+          if [ "$EVENT" = schedule ]; then
+            since=$(date -u -d '8 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/patrol-android.yml/runs?event=workflow_dispatch&created=%3E%3D$since&per_page=1" \
+              --jq .total_count 2> /dev/null || echo '')
+            if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then
+              skip=true
+              echo "Passage déjà lancé dans les 8 dernières heures ($n, workflow_dispatch) : rien à faire."
+              echo "::notice::Schedule de secours sans objet : passage déjà lancé."
+            elif [ -z "$n" ]; then
+              echo "::warning::Passages précédents illisibles : passage de secours lancé."
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+      - id: plan
+        env:
+          CHOICE: ${{ inputs.app || 'toutes' }}
+          RETRIES_INPUT: ${{ inputs.retries }}
+          RETRIES_VAR: ${{ vars.PATROL_RETRIES }}
+          BUDGET_VAR: ${{ vars.PATROL_RETRY_BUDGET_MIN }}
+        run: |
+          retries=${RETRIES_INPUT:-${RETRIES_VAR:-1}}
+          [[ "$retries" =~ ^[0-9]+$ ]] || { echo "::warning::relances invalides : 1"; retries=1; }
+          [ "$retries" -le 3 ] || retries=3
+          budget=${BUDGET_VAR:-15}
+          [[ "$budget" =~ ^[0-9]+$ ]] || { echo "::warning::budget des relances invalide : 15"; budget=15; }
+          [ "$budget" -le 60 ] || budget=60
+          [ "$retries" -gt 0 ] || budget=0
+          step_timeout=$(( 10 + SHARD_TIMEOUT_MIN + budget + 5 ))
+          job_timeout=$(( step_timeout + 20 ))
+          {
+            echo "retries=$retries"
+            echo "budget=$budget"
+            echo "step_timeout=$step_timeout"
+            echo "job_timeout=$job_timeout"
+          } >> "$GITHUB_OUTPUT"
+          echo "Relances des tests sans résultat : $retries (budget $budget min) ; limites : étape $step_timeout min, job $job_timeout min"
+          case "$CHOICE" in
+            candidate) apps='["candidate"]' ;;
+            haulier) apps='["haulier"]' ;;
+            *) apps='["candidate","haulier"]' ;;
+          esac
+          shards=$(node -e '
+            const apps = JSON.parse(process.argv[1]);
+            const n = {candidate: +process.env.SHARDS_CANDIDATE, haulier: +process.env.SHARDS_HAULIER};
+            console.log(JSON.stringify(apps.flatMap((app) => Array.from({length: n[app]}, (_, index) => ({app, index, count: n[app]})))));
+          ' "$apps")
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "Apps : $apps ; lots : $(echo "$shards" | jq length)"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.plan.outputs.apps) }}
+    env:
+      APP: ${{ matrix.app }}
+      APP_DIR: ${{ github.workspace }}/app
+      LAB_DIR: ${{ github.workspace }}/lab
+      LOGS: ${{ github.workspace }}/logs
+    steps:
+      - name: Scripts (dépôt privé)
+        env:
+          SRC_USER: ${{ secrets.GITLAB_DEPLOY_USER }}
+          SRC_TOKEN: ${{ secrets.GITLAB_DEPLOY_TOKEN }}
+          CI_REPO: ${{ secrets.CI_SCRIPTS_REPO }}
+          CI_REF: ${{ vars.CI_SCRIPTS_REF || 'main' }}
+        run: |
+          auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+
+      - name: Variables (masquées)
+        id: infisical
+        env:
+          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
+        run: node ci/scripts/infisical-env.mjs
+
+      - name: Clones (dépôts privés)
+        env:
+          GITLAB_USER: ${{ secrets.GITLAB_DEPLOY_USER }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_DEPLOY_TOKEN }}
+          GITLAB_CORE_USER: ${{ secrets.GITLAB_CORE_DEPLOY_USER }}
+          GITLAB_CORE_TOKEN: ${{ secrets.GITLAB_CORE_DEPLOY_TOKEN }}
+        run: bash ci/scripts/clone.sh
+
+      - name: Place disque et mémoire
+        run: bash ci/scripts/runner-space.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache-key: 'flutter-pub-:os:-:arch:-:version:-${{ matrix.app }}-${{ hashFiles(''app/pubspec.lock'') }}'
+
+      - name: Code natif (cache)
+        uses: actions/cache@v4
+        with:
+          path: app/.dart_tool/hooks_runner
+          key: hooks-${{ matrix.app }}-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('app/pubspec.lock') }}
+
+      - name: Compilation de l'app et de l'app de test
+        id: build
+        run: bash ci/scripts/build.sh
+
+      - name: Code natif (nettoyage du cache)
+        if: steps.build.outcome == 'success'
+        run: |
+          shopt -s nullglob
+          for d in app/.dart_tool/hooks_runner/shared/*/build/*/; do
+            find "$d" -mindepth 1 -maxdepth 1 ! -name install -exec rm -rf {} +
+          done
+          du -sh app/.dart_tool/hooks_runner 2>/dev/null | cut -f1 | sed 's/^/Cache du code natif : /'
+
+      - name: APK et manifeste (chiffrés)
+        run: bash ci/scripts/seal.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/build-$APP.enc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.app }}
+          path: ${{ runner.temp }}/build-${{ matrix.app }}.enc
+          retention-days: 1
+
+      - name: Journaux de compilation (chiffrés)
+        if: always() && (steps.build.outcome == 'failure' || steps.build.outcome == 'success')
+        run: bash ci/scripts/seal.sh "$LOGS" "$RUNNER_TEMP/results-$APP-build.enc"
+
+      - if: always() && (steps.build.outcome == 'failure' || steps.build.outcome == 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outcome == 'failure' && 'results' || 'logs' }}-${{ matrix.app }}-build
+          path: ${{ runner.temp }}/results-${{ matrix.app }}-build.enc
+          retention-days: 14
+
+  test:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.job_timeout) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      APP: ${{ matrix.shard.app }}
+      APP_DIR: ${{ github.workspace }}/app
+      LAB_DIR: ${{ github.workspace }}/lab
+      OUT_DIR: ${{ github.workspace }}/out
+    steps:
+      - name: Scripts (dépôt privé)
+        env:
+          SRC_USER: ${{ secrets.GITLAB_DEPLOY_USER }}
+          SRC_TOKEN: ${{ secrets.GITLAB_DEPLOY_TOKEN }}
+          CI_REPO: ${{ secrets.CI_SCRIPTS_REPO }}
+          CI_REF: ${{ vars.CI_SCRIPTS_REF || 'main' }}
+        run: |
+          auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+
+      - name: Compilation de l'app disponible ?
+        id: bundle
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: build-${{ matrix.shard.app }}
+          path: ${{ runner.temp }}
+
+      - name: Variables (masquées)
+        if: steps.bundle.outcome == 'success'
+        env:
+          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
+        run: node ci/scripts/infisical-env.mjs
+
+      - name: Clones (dépôts privés)
+        if: steps.bundle.outcome == 'success'
+        env:
+          GITLAB_USER: ${{ secrets.GITLAB_DEPLOY_USER }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_DEPLOY_TOKEN }}
+          GITLAB_CORE_USER: ${{ secrets.GITLAB_CORE_DEPLOY_USER }}
+          GITLAB_CORE_TOKEN: ${{ secrets.GITLAB_CORE_DEPLOY_TOKEN }}
+          SKIP_CORE: 'true'
+        run: bash ci/scripts/clone.sh
+
+      - name: APK et manifeste en place
+        if: steps.bundle.outcome == 'success'
+        run: |
+          bash ci/scripts/unseal.sh "$RUNNER_TEMP/build-$APP.enc" "$RUNNER_TEMP/bundle"
+          cp -R "$RUNNER_TEMP/bundle/app/." "$APP_DIR/"
+          rm -rf "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/build-$APP.enc"
+          m=https://dl.google.com/dl/android/maven2/androidx/test
+          g=$HOME/.gradle/caches/modules-2/files-2.1
+          mkdir -p "$g/androidx.test/orchestrator/1.5.1/ci" "$g/androidx.test.services/test-services/1.5.0/ci"
+          curl -fsSL -o "$g/androidx.test/orchestrator/1.5.1/ci/orchestrator-1.5.1.apk" "$m/orchestrator/1.5.1/orchestrator-1.5.1.apk"
+          curl -fsSL -o "$g/androidx.test.services/test-services/1.5.0/ci/test-services-1.5.0.apk" "$m/services/test-services/1.5.0/test-services-1.5.0.apk"
+
+      - name: Durées du dernier passage
+        if: steps.bundle.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: durations-${{ matrix.shard.app }}.json
+          key: durations-${{ matrix.shard.app }}-${{ github.run_id }}
+          restore-keys: durations-${{ matrix.shard.app }}-
+
+      - name: Lot ${{ matrix.shard.index }} (${{ matrix.shard.app }})
+        if: steps.bundle.outcome == 'success'
+        run: |
+          mkdir -p "$APP_DIR/build/patrol"
+          [ -f "durations-$APP.json" ] && cp "durations-$APP.json" "$APP_DIR/build/patrol/durations-android.json"
+          node ci/scripts/shard.mjs "$APP_DIR" "durations-$APP.json" ${{ matrix.shard.index }} ${{ matrix.shard.count }} "$RUNNER_TEMP/shard-files.txt"
+          echo "SHARD_FILES=$RUNNER_TEMP/shard-files.txt" >> "$GITHUB_ENV"
+
+      - name: KVM
+        if: steps.bundle.outcome == 'success'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Tests sur l'émulateur
+        if: steps.bundle.outcome == 'success'
+        timeout-minutes: ${{ fromJSON(needs.plan.outputs.step_timeout) }}
+        env:
+          PATROL_RETRIES: ${{ needs.plan.outputs.retries }}
+          PATROL_RETRY_BUDGET_MIN: ${{ needs.plan.outputs.budget }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.ANDROID_API_LEVEL }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6144M
+          cores: 3
+          emulator-boot-timeout: 600
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash ci/scripts/run-shard.sh
+
+      - name: Résultats (chiffrés)
+        if: always() && steps.bundle.outcome == 'success'
+        run: bash ci/scripts/seal.sh "$OUT_DIR" "$RUNNER_TEMP/results-$APP-${{ matrix.shard.index }}.enc"
+
+      - if: always() && steps.bundle.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.shard.app }}-${{ matrix.shard.index }}
+          path: ${{ runner.temp }}/results-${{ matrix.shard.app }}-${{ matrix.shard.index }}.enc
+          retention-days: 14
+
+  report:
+    needs: [plan, test]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Scripts (dépôt privé)
+        env:
+          SRC_USER: ${{ secrets.GITLAB_DEPLOY_USER }}
+          SRC_TOKEN: ${{ secrets.GITLAB_DEPLOY_TOKEN }}
+          CI_REPO: ${{ secrets.CI_SCRIPTS_REPO }}
+          CI_REF: ${{ vars.CI_SCRIPTS_REF || 'main' }}
+        run: |
+          auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+
+      - name: Variables (masquées)
+        env:
+          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
+        run: node ci/scripts/infisical-env.mjs
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: ${{ runner.temp }}/enc
+
+      - name: Bilan (compteurs)
+        env:
+          APPS: ${{ needs.plan.outputs.apps }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/res"
+          for f in "$RUNNER_TEMP"/enc/*/*.enc; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f" .enc); bash ci/scripts/unseal.sh "$f" "$RUNNER_TEMP/res/${name#results-}"
+          done
+          node ci/scripts/report.mjs "$RUNNER_TEMP/res" durations
+
+      - name: Durées pour la prochaine répartition
+        if: always()
+        run: ls durations/durations-*.json > /dev/null 2>&1 && cp durations/durations-*.json . || true
+
+      - if: always() && hashFiles('durations-candidate.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: durations-candidate.json
+          key: durations-candidate-${{ github.run_id }}
+
+      - if: always() && hashFiles('durations-haulier.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: durations-haulier.json
+          key: durations-haulier-${{ github.run_id }}
