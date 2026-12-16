@@ -133,6 +133,7 @@ jobs:
           auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::$auth"
           git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+          bash ci/scripts/vars-fetch.sh
 
       - name: Variables (masquées)
         id: infisical
@@ -140,6 +141,7 @@ jobs:
           INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
           INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          E2E_VARS_KEY: ${{ secrets.E2E_VARS_KEY }}
           REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
         run: node ci/scripts/infisical-env.mjs
 
@@ -209,6 +211,7 @@ jobs:
           auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::$auth"
           git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+          bash ci/scripts/vars-fetch.sh
 
       - name: Compilation de l'app disponible ?
         id: bundle
@@ -224,6 +227,7 @@ jobs:
           INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
           INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          E2E_VARS_KEY: ${{ secrets.E2E_VARS_KEY }}
           REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
         run: node ci/scripts/infisical-env.mjs
 
@@ -316,12 +320,14 @@ jobs:
           auth=$(printf '%s:%s' "$SRC_USER" "$SRC_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           git -c "http.extraHeader=Authorization: Basic $auth" clone -q --depth 1 --branch "$CI_REF" "$CI_REPO" ci
+          bash ci/scripts/vars-fetch.sh
 
       - name: Variables (masquées)
         env:
           INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
           INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
+          E2E_VARS_KEY: ${{ secrets.E2E_VARS_KEY }}
           REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
         run: node ci/scripts/infisical-env.mjs
 
