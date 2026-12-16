@@ -21,6 +21,11 @@ on:
         description: Relances des tests sans résultat (vide = variable du dépôt PATROL_RETRIES, sinon 1 ; 0 = jamais)
         required: false
         default: ''
+      enchainer_ios:
+        description: Lancer le passage iOS à la fin de celui-ci (jamais les deux en même temps)
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: patrol-uat
@@ -389,3 +394,30 @@ jobs:
         with:
           path: durations-haulier.json
           key: durations-haulier-${{ github.run_id }}
+
+  # Passage iOS enchaîné : même compte de recette, donc jamais en même temps (groupe de concurrence commun, sans annulation :
+  # le passage iOS attend la fin de celui-ci). Lancé par le déclenchement de nuit (entrée enchainer_ios) ou par le filet de
+  # secours ; jamais pour un passage à la main sans l'entrée. Lancé même si des tests Android sont en échec.
+  enchainer-ios:
+    needs: [plan, report]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' && (github.event_name == 'schedule' || inputs.enchainer_ios) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Passage iOS (si aucun n'a démarré depuis 4 heures)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ inputs.app || 'toutes' }}
+        run: |
+          since=$(date -u -d '4 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/patrol-ios.yml/runs?created=%3E%3D$since&per_page=1" \
+            --jq .total_count 2> /dev/null || echo '')
+          if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then
+            echo "::notice::Passage iOS déjà lancé dans les 4 dernières heures : rien à enchaîner."
+            exit 0
+          fi
+          gh workflow run patrol-ios.yml --ref "$GITHUB_REF_NAME" -f app="$APP" -f app_ref="$APP_REF"
+          echo "Passage iOS demandé (apps : $APP) ; il démarre à la fin de ce passage."

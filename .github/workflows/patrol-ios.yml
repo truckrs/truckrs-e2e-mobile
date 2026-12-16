@@ -4,7 +4,7 @@
 name: Patrol iOS (UAT)
 
 on:
-  # Déclenchement à la main seulement tant que les passages ne sont pas validés (le filet nocturne viendra ensuite).
+  # À la main, ou enchaîné à la fin du passage Android de la nuit (jamais en même temps : groupe de concurrence commun).
   workflow_dispatch:
     inputs:
       app:
