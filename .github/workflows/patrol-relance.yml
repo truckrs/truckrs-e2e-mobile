@@ -1,4 +1,4 @@
-# Relance automatique d'un passage Patrol dont un job n'a jamais obtenu de runner (file d'attente des runners macOS gratuits :
+# Relance automatique d'un passage Patrol dont un job n'a jamais obtenu de runner (ou dont l'étape Variables a échoué faute de réseau) (file d'attente des runners macOS gratuits :
 # « The job was not acquired by Runner … even after multiple attempts »). Seuls les jobs en échec sont rejoués, au plus deux fois
 # par passage. Un passage annulé à la main, ou en échec pour une autre raison (tests, compilation), n'est jamais relancé.
 name: Patrol relance (runner non obtenu)
@@ -36,7 +36,14 @@ jobs:
             fi
           done
           echo "Jobs sans runner : $orphans (passage $ATTEMPT sur 3 au plus)"
-          if [ "$orphans" -gt 0 ]; then
+          # Jobs dont l'étape « Variables (masquées) » a échoué (réseau indisponible pendant plusieurs minutes) : aucun test n'a
+          # tourné, le lot est à rejouer.
+          vars_ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure") | select(any(.steps[]?; .name == "Variables (masquées)" and .conclusion == "failure")) | .id' \
+            2> /dev/null || echo '')
+          vars_failed=$(echo "$vars_ids" | grep -c . || true)
+          echo "Jobs dont l'étape Variables a échoué : $vars_failed"
+          if [ "$orphans" -gt 0 ] || [ "$vars_failed" -gt 0 ]; then
             gh run rerun "$RUN_ID" --failed
-            echo "::notice::Jobs en échec relancés (aucun runner obtenu au passage $ATTEMPT)."
+            echo "::notice::Jobs en échec relancés (runner non obtenu : $orphans, étape Variables en échec : $vars_failed ; passage $ATTEMPT)."
           fi
