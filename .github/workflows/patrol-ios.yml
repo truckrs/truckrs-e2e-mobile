@@ -229,7 +229,9 @@ jobs:
           INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
           E2E_VARS_KEY: ${{ secrets.E2E_VARS_KEY }}
           REQUIRED_VARS: E2E_MOBILE_RESULTS_KEY
-        run: node ci/scripts/infisical-env.mjs
+        run: |
+          node ci/scripts/infisical-env.mjs
+          bash ci/scripts/preflight-uat.sh
 
       - name: Clones (dépôts privés)
         if: steps.bundle.outcome == 'success'
