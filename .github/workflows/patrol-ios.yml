@@ -294,6 +294,12 @@ jobs:
           path: ${{ runner.temp }}/results-${{ matrix.shard.app }}-${{ matrix.shard.index }}.enc
           retention-days: 14
 
+      - name: Lot sans produit de build
+        if: always() && steps.bundle.outcome != 'success'
+        run: |
+          echo "::error::Aucun produit de build pour ce lot : aucun test n'a tourné, le passage ne peut pas être vert."
+          exit 1
+
   report:
     needs: [plan, test]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' }}
